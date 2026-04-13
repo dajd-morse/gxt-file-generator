@@ -1,0 +1,16 @@
+# Generated output
+output_test/
+output/
+
+# Excel temp/lock files
+~$*.xlsx
+~$*.xls
+
+# Claude IDE config
+.claude/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.env
