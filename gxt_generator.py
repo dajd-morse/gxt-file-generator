@@ -11,6 +11,7 @@ Usage:
 
 import argparse
 import os
+import re
 import sys
 import pandas as pd
 
@@ -24,8 +25,24 @@ GXT_MAP = {
 
 BEAM_COLUMNS = ['XAA', 'XR1', 'XR2', 'XR3', 'SMK']
 
-# Fields to replace in every GXT file (key in file -> value source)
-BASE_REPLACE_KEYS = {'ntc_id', 'adm', 'sat_name', 'beam_id', 'emi_rcp', 'reason'}
+# Header rows (column A label) that must be present with a real value before a
+# run is allowed to write anything. Keyed by the Excel label.
+REQUIRED_HEADER_KEYS = ['Filing Name', 'NTC ID', 'Administration', 'Filing Type',
+                        'diag_spec_mask']
+
+# Beam names become filenames and are injected as GXT replacement values, so
+# they are restricted to a filename-safe whitelist.
+BEAM_NAME_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+
+# Text files are opened latin-1: it is byte-transparent for line-oriented
+# editing (every byte round-trips) and behaves identically on every platform,
+# satisfying NF-04. Do not switch to UTF-8 unless the GXT format requires it.
+FILE_ENCODING = 'latin-1'
+
+
+def cell_str(x):
+    """Normalize a raw pandas cell to a trimmed string ('' for NaN)."""
+    return str(x).strip() if pd.notna(x) else ''
 
 
 def parse_excel(excel_path):
@@ -36,36 +53,94 @@ def parse_excel(excel_path):
     header = {}
     beams_header_row = None
     for idx, row in df.iterrows():
-        cell0 = str(row.iloc[0]).strip() if pd.notna(row.iloc[0]) else ''
-        cell1 = str(row.iloc[1]).strip() if pd.notna(row.iloc[1]) else ''
+        cell0 = cell_str(row.iloc[0])
+        cell1 = cell_str(row.iloc[1])
         if cell0 == 'Beam Name':
             beams_header_row = idx
             break
-        if cell0 and cell0 not in ('Beams', 'nan'):
+        if cell0 and cell0 != 'Beams':
             header[cell0] = cell1
 
     if beams_header_row is None:
         raise ValueError("Could not find 'Beam Name' header row in the Excel sheet.")
 
-    col_names = [
-        str(v).strip() if pd.notna(v) else ''
-        for v in df.iloc[beams_header_row]
-    ]
+    col_names = [cell_str(v) for v in df.iloc[beams_header_row]]
+
+    non_empty_cols = [c for c in col_names if c]
+    dupes = sorted({c for c in non_empty_cols if non_empty_cols.count(c) > 1})
+    if dupes:
+        raise ValueError(
+            f"Duplicate column header(s) in the beam table: {', '.join(dupes)}. "
+            "Each column name must be unique."
+        )
 
     beams = []
     for idx in range(beams_header_row + 1, len(df)):
         row = df.iloc[idx]
-        name = str(row.iloc[0]).strip() if pd.notna(row.iloc[0]) else ''
-        if not name or name == 'nan':
+        name = cell_str(row.iloc[0])
+        if not name:
             continue
-        beam = {col_names[i]: (str(row.iloc[i]).strip() if pd.notna(row.iloc[i]) else '')
+        beam = {col_names[i]: cell_str(row.iloc[i])
                 for i in range(len(col_names)) if col_names[i]}
         beams.append(beam)
 
     return header, beams
 
 
-def process_line(line, replacements, smk_diag_no=None):
+def validate_inputs(header, beams):
+    """Raise ValueError if the parsed data would produce a corrupt filing.
+
+    All problems are collected and reported together so the user fixes the
+    workbook once rather than discovering issues one run at a time. On any
+    failure the run writes zero files (abort-the-whole-run policy).
+    """
+    errors = []
+
+    for key in REQUIRED_HEADER_KEYS:
+        val = header.get(key, '')
+        if val == '' or val == '?':
+            errors.append(
+                f"Header field '{key}' is missing, empty, or a '?' placeholder."
+            )
+
+    if not beams:
+        errors.append("No beam rows found under the 'Beam Name' header.")
+
+    seen = {}
+    for i, beam in enumerate(beams, start=1):
+        name = beam.get('Beam Name', '')
+        label = name if name else f"#{i}"
+
+        if not BEAM_NAME_RE.match(name):
+            errors.append(
+                f"Beam {label} name is empty or contains illegal characters "
+                "(allowed: letters, digits, '_', '-')."
+            )
+        else:
+            dup_key = name.lower()
+            if dup_key in seen:
+                errors.append(
+                    f"Duplicate beam name '{name}' (beams #{seen[dup_key]} and #{i}); "
+                    "generated files would overwrite each other."
+                )
+            else:
+                seen[dup_key] = i
+
+        rcp = beam.get('EMI_RCP', '').strip().upper()
+        if rcp not in ('E', 'R'):
+            errors.append(
+                f"Beam {label} has EMI_RCP='{beam.get('EMI_RCP', '')}'; "
+                "must be exactly 'E' or 'R'."
+            )
+
+    if errors:
+        raise ValueError(
+            "Input validation failed — no files written:\n  - "
+            + "\n  - ".join(errors)
+        )
+
+
+def process_line(line, replacements):
     """Return the line with its value substituted if the key matches."""
     stripped = line.rstrip('\r\n')
     eol = line[len(stripped):]          # preserve original line ending
@@ -74,19 +149,28 @@ def process_line(line, replacements, smk_diag_no=None):
         if stripped.startswith(f'{key}='):
             return f'{key}={value}{eol}'
 
-    if smk_diag_no is not None and stripped.startswith('diag_no='):
-        return f'diag_no={smk_diag_no}{eol}'
-
     return line
 
 
-def generate_gxt(template_path, output_path, replacements, smk_diag_no=None):
-    with open(template_path, 'r', newline='') as f:
-        lines = f.readlines()
+def generate_gxt(template_lines, output_path, replacements):
+    """Write a GXT from cached template lines with key=value substitution.
 
-    out_lines = [process_line(l, replacements, smk_diag_no) for l in lines]
+    Substitution stops as soon as the ``pict_bytes=`` line is reached: every
+    line after it is the embedded base64 PNG payload and is copied verbatim so
+    that a payload chunk which happens to spell a key (e.g. ``adm=``) can never
+    be rewritten.
+    """
+    out_lines = []
+    substituting = True
+    for line in template_lines:
+        if substituting:
+            out_lines.append(process_line(line, replacements))
+            if line.lstrip().startswith('pict_bytes='):
+                substituting = False
+        else:
+            out_lines.append(line)
 
-    with open(output_path, 'w', newline='') as f:
+    with open(output_path, 'w', newline='', encoding=FILE_ENCODING) as f:
         f.writelines(out_lines)
 
 
@@ -98,29 +182,42 @@ def run_generation(excel_path, ref_gxt_dir, output_dir, log_func=None):
         else:
             print(msg)
 
-    os.makedirs(output_dir, exist_ok=True)
-
     header, beams = parse_excel(excel_path)
 
-    ntc_id         = header.get('NTC ID', '?')
-    adm            = header.get('Administration', '?')
-    sat_name       = header.get('Filing Name', '?')
-    reason         = header.get('Filing Type', '?')
-    diag_spec_mask = header.get('diag_spec_mask', '1')
+    # Fail loudly before writing anything if the data would corrupt the filing.
+    validate_inputs(header, beams)
+
+    ntc_id         = header['NTC ID']
+    adm            = header['Administration']
+    sat_name       = header['Filing Name']
+    reason         = header['Filing Type']
+    diag_spec_mask = header['diag_spec_mask']
 
     log(f"Filing:  {sat_name}")
     log(f"NTC ID:  {ntc_id}  |  ADM: {adm}  |  Reason: {reason}  |  diag_spec_mask: {diag_spec_mask}")
     log(f"Beams:   {len(beams)}")
     log("")
 
+    # Read each referenced template once (NF-02: warn + skip if missing).
+    needed = {col for beam in beams for col in BEAM_COLUMNS
+              if beam.get(col, '').upper() == 'X'}
+    template_cache = {}
+    for col in needed:
+        template_path = os.path.join(ref_gxt_dir, GXT_MAP[col])
+        if not os.path.exists(template_path):
+            log(f"  WARNING: template not found: {template_path}")
+            continue
+        with open(template_path, 'r', newline='', encoding=FILE_ENCODING) as f:
+            template_cache[col] = f.readlines()
+
+    os.makedirs(output_dir, exist_ok=True)
+
     count = 0
     for beam in beams:
-        beam_name = beam.get('Beam Name', '')
-        emi_rcp   = beam.get('EMI_RCP', '')
-        if not beam_name:
-            continue
+        beam_name = beam['Beam Name']
+        emi_rcp   = beam['EMI_RCP'].strip().upper()
 
-        replacements = {
+        base_replacements = {
             'ntc_id':   ntc_id,
             'adm':      adm,
             'sat_name': sat_name,
@@ -132,19 +229,19 @@ def run_generation(excel_path, ref_gxt_dir, output_dir, log_func=None):
         for col in BEAM_COLUMNS:
             if beam.get(col, '').upper() != 'X':
                 continue
+            if col not in template_cache:
+                continue  # missing template already warned about above
 
-            template_name = GXT_MAP[col]
-            template_path = os.path.join(ref_gxt_dir, template_name)
-
-            if not os.path.exists(template_path):
-                log(f"  WARNING: template not found: {template_path}")
-                continue
-
-            output_name = f"{beam_name}_{template_name}"
+            output_name = f"{beam_name}_{GXT_MAP[col]}"
             output_path = os.path.join(output_dir, output_name)
 
-            smk_diag_no = diag_spec_mask if col == 'SMK' else None
-            generate_gxt(template_path, output_path, replacements, smk_diag_no)
+            # SMK is the only type whose diag_no is data-driven; fold it into a
+            # per-type copy of the shared dict so there is one substitution path.
+            replacements = base_replacements
+            if col == 'SMK':
+                replacements = {**base_replacements, 'diag_no': diag_spec_mask}
+
+            generate_gxt(template_cache[col], output_path, replacements)
             log(f"  {output_name}")
             count += 1
 
@@ -170,6 +267,8 @@ def cli_main(args):
 # ---------------------------------------------------------------------------
 
 def gui_main():
+    import queue
+    import threading
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
 
@@ -219,12 +318,31 @@ def gui_main():
     log_box.pack(side=tk.LEFT, fill=tk.BOTH)
     scrollbar.config(command=log_box.yview)
 
+    # Generation runs on a worker thread; it hands log lines and completion
+    # events back to the Tk main loop through this queue so the GUI never
+    # freezes ("Not Responding") during a long run.
+    ui_queue = queue.Queue()
+
     def log(msg):
-        log_box.configure(state='normal')
-        log_box.insert(tk.END, msg + '\n')
-        log_box.see(tk.END)
-        log_box.configure(state='disabled')
-        root.update_idletasks()
+        ui_queue.put(('log', msg))
+
+    def drain_queue():
+        try:
+            while True:
+                kind, payload = ui_queue.get_nowait()
+                if kind == 'log':
+                    log_box.configure(state='normal')
+                    log_box.insert(tk.END, payload + '\n')
+                    log_box.see(tk.END)
+                    log_box.configure(state='disabled')
+                elif kind == 'done':
+                    run_btn.configure(state='normal')
+                elif kind == 'error':
+                    run_btn.configure(state='normal')
+                    messagebox.showerror("Error", payload)
+        except queue.Empty:
+            pass
+        root.after(100, drain_queue)
 
     def clear_log():
         log_box.configure(state='normal')
@@ -255,18 +373,22 @@ def gui_main():
 
         clear_log()
         run_btn.configure(state='disabled')
-        try:
-            run_generation(excel, ref, output, log_func=log)
-        except Exception as exc:
-            log(f"\nERROR: {exc}")
-            messagebox.showerror("Error", str(exc))
-        finally:
-            run_btn.configure(state='normal')
+
+        def worker():
+            try:
+                run_generation(excel, ref, output, log_func=log)
+                ui_queue.put(('done', None))
+            except Exception as exc:
+                ui_queue.put(('log', f"\nERROR: {exc}"))
+                ui_queue.put(('error', str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     run_btn = tk.Button(root, text="Generate GXT Files", command=on_run,
                         width=20, bg='#4CAF50', fg='white', font=('Arial', 10, 'bold'))
     run_btn.grid(row=4, column=0, columnspan=3, pady=10)
 
+    root.after(100, drain_queue)
     root.mainloop()
 
 

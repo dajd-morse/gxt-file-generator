@@ -72,11 +72,16 @@ gxt_generator.py
 ├── parse_excel(excel_path)
 │       Reads the GXT-data sheet; returns (header_dict, beams_list)
 │
-├── process_line(line, replacements, smk_diag_no)
+├── validate_inputs(header, beams)
+│       Raises ValueError (listing every problem) if the data would
+│       produce a corrupt filing; run writes nothing on failure
+│
+├── process_line(line, replacements)
 │       Substitutes key=value pairs in a single text line
 │
-├── generate_gxt(template_path, output_path, replacements, smk_diag_no)
-│       Reads a template, applies substitutions, writes the output file
+├── generate_gxt(template_lines, output_path, replacements)
+│       Applies substitutions to cached template lines, writes the output
+│       file (substitution stops at pict_bytes= to protect the PNG payload)
 │
 ├── run_generation(excel_path, ref_gxt_dir, output_dir, log_func)
 │       Orchestrates the full generation run; calls the functions above
@@ -117,7 +122,11 @@ User invokes script
 
 The workbook must contain a sheet named **`GXT-data`** with the following layout.
 
-#### Header Block (rows 0–4, columns A–B)
+#### Header Block (rows 1–5, columns A–B)
+
+Row 0 is the `GXT Summary Data` title and is ignored. All five keys below are
+**required**: each must be present with a non-empty value that is not the `?`
+placeholder, or the run aborts before writing any file (see §6.1a).
 
 | Column A (key) | Column B (value) | Maps to GXT field |
 |---|---|---|
@@ -133,8 +142,8 @@ The Beams table starts with a row whose first cell is `Beam Name`. Subsequent ro
 
 | Column | Description |
 |---|---|
-| `Beam Name` | Unique beam identifier string (used in output filename and `beam_id`) |
-| `EMI_RCP` | Emission/reception polarisation code (`E` or `R`) |
+| `Beam Name` | Unique beam identifier (used in output filename and `beam_id`). Must match `[A-Za-z0-9_-]+` and be unique across the table (case-insensitive) — see §6.1a. |
+| `EMI_RCP` | Emission/reception polarisation code; must be exactly `E` or `R` (after strip/upper) — see §6.1a |
 | `XAA` | `X` if an XAA-type diagram should be generated for this beam |
 | `XR1` | `X` if an XR1-type diagram should be generated |
 | `XR2` | `X` if an XR2-type diagram should be generated |
@@ -185,7 +194,9 @@ n_diag=1
 beam_id=<Beam Name>
 emi_rcp=<EMI_RCP>
 reason=<Filing Type>
-diag_no=1
+diag_no=<preserved>           ← NOT substituted for XAA/XR; the template's
+                                own value is kept (4 / 1 / 2 / 3 for
+                                XAA / XR1 / XR2 / XR3 respectively)
 
 [NGeoSADiag]
 n_rgn=1
@@ -232,37 +243,55 @@ pict_bytes=<base64 PNG data>  ← preserved
 3. Record that row index as `beams_header_row`.
 4. Collect column names from that row.
 5. Iterate subsequent rows, creating a dict per beam; skip rows with an empty `Beam Name`.
-6. Return `(header, beams)`.
+6. Reject the workbook if the beam table has duplicate column headers.
+7. Return `(header, beams)`.
 
-### 6.2 `process_line(line, replacements, smk_diag_no)`
+### 6.1a `validate_inputs(header, beams)`
+
+Runs after `parse_excel` and before any file is written. It collects **all**
+problems and, if any exist, raises a single `ValueError` listing them, so the
+run writes zero files (abort-the-whole-run policy). Checks:
+
+1. Every key in `REQUIRED_HEADER_KEYS` is present, non-empty, and not `?`.
+2. At least one beam row exists.
+3. Each `Beam Name` matches `[A-Za-z0-9_-]+` (blocks path separators, `..`,
+   embedded newlines, and Windows-illegal characters).
+4. No two beam names collide case-insensitively (would overwrite output).
+5. Each `EMI_RCP` is exactly `E` or `R` after strip/upper.
+
+### 6.2 `process_line(line, replacements)`
 
 1. Strip trailing CR/LF, preserving the original end-of-line sequence.
 2. Check whether the line starts with `{key}=` for any key in `replacements`.
 3. If matched, return `{key}={value}{eol}`.
-4. If `smk_diag_no` is set and the line starts with `diag_no=`, return `diag_no={smk_diag_no}{eol}`.
-5. Otherwise return the line unchanged.
+4. Otherwise return the line unchanged.
 
-### 6.3 `generate_gxt(template_path, output_path, replacements, smk_diag_no)`
+(The SMK `diag_no` override is no longer a separate parameter — it is added to
+the `replacements` dict for SMK files by `run_generation`.)
 
-1. Open the template file in text mode with `newline=''` to preserve original line endings.
-2. Apply `process_line` to every line.
-3. Write all processed lines to the output path with `newline=''`.
+### 6.3 `generate_gxt(template_lines, output_path, replacements)`
+
+1. Iterate the cached template lines, applying `process_line` to each.
+2. Once a line starting with `pict_bytes=` is seen, copy every following line
+   verbatim — the embedded base64 PNG payload is never scanned for keys.
+3. Write all lines to the output path with `newline=''` and `encoding='latin-1'`.
 
 ### 6.4 `run_generation(excel_path, ref_gxt_dir, output_dir, log_func)`
 
 1. Call `parse_excel` to obtain `header` and `beams`.
-2. Extract scalar filing values from `header`.
-3. Create `output_dir` if it does not exist.
-4. For each beam:
-   a. Build the `replacements` dict.
+2. Call `validate_inputs` — abort (write nothing) on any problem.
+3. Extract scalar filing values from `header` (guaranteed present by step 2).
+4. Read each referenced template once into a cache; warn + skip any missing one.
+5. Create `output_dir` if it does not exist.
+6. For each beam:
+   a. Build the base `replacements` dict.
    b. For each of `[XAA, XR1, XR2, XR3, SMK]`:
       - Skip if the beam's value for that column is not `X` (case-insensitive).
-      - Look up the template filename in `GXT_MAP`.
-      - Warn and skip if the template file does not exist.
-      - Set `smk_diag_no = diag_spec_mask` for SMK, else `None`.
-      - Call `generate_gxt`.
+      - Skip if its template was missing (already warned in step 4).
+      - For SMK, add `diag_no = diag_spec_mask` to a per-type copy of the dict.
+      - Call `generate_gxt` with the cached template lines.
       - Log the output filename.
-5. Log the total count and output directory.
+7. Log the total count and output directory.
 
 ---
 
@@ -325,7 +354,9 @@ Run with no arguments to launch GUI mode.
 |---|---|---|
 | `GXT_MAP` | `dict[str, str]` | Maps column name to template filename (e.g. `"XR1" → "XR1_SA.gxt"`) |
 | `BEAM_COLUMNS` | `list[str]` | Ordered list of diagram-type column names: `["XAA","XR1","XR2","XR3","SMK"]` |
-| `BASE_REPLACE_KEYS` | `set[str]` | GXT field keys subject to substitution: `ntc_id, adm, sat_name, beam_id, emi_rcp, reason` |
+| `REQUIRED_HEADER_KEYS` | `list[str]` | Header labels that must be present with a non-`?` value: `Filing Name, NTC ID, Administration, Filing Type, diag_spec_mask` |
+| `BEAM_NAME_RE` | `re.Pattern` | Filename-safe whitelist for beam names: `^[A-Za-z0-9_-]+$` |
+| `FILE_ENCODING` | `str` | `'latin-1'` — byte-transparent, platform-independent I/O encoding (NF-04) |
 
 ### Functions
 
@@ -337,30 +368,39 @@ Run with no arguments to launch GUI mode.
 
 **Returns:** `(header, beams)` where `header` is a `str→str` dict of filing metadata and `beams` is a list of per-beam dicts.
 
-**Raises:** `ValueError` if the `Beam Name` header row cannot be located.
+**Raises:** `ValueError` if the `Beam Name` header row cannot be located, or if the beam table has duplicate column headers.
 
 ---
 
-#### `process_line(line, replacements, smk_diag_no=None) → str`
+#### `validate_inputs(header, beams)`
+
+| Parameter | Type | Description |
+|---|---|---|
+| `header` | `dict[str,str]` | Filing metadata from `parse_excel` |
+| `beams` | `list[dict]` | Per-beam records from `parse_excel` |
+
+**Raises:** `ValueError` listing every validation problem (see §6.1a). Callers should treat this as "abort, write nothing."
+
+---
+
+#### `process_line(line, replacements) → str`
 
 | Parameter | Type | Description |
 |---|---|---|
 | `line` | `str` | Raw line from the template file (including its line ending) |
-| `replacements` | `dict[str,str]` | Field substitutions to apply |
-| `smk_diag_no` | `str \| None` | If set, replaces the value of `diag_no=` with this string |
+| `replacements` | `dict[str,str]` | Field substitutions to apply (includes `diag_no` for SMK) |
 
 **Returns:** The line with at most one substitution applied.
 
 ---
 
-#### `generate_gxt(template_path, output_path, replacements, smk_diag_no=None)`
+#### `generate_gxt(template_lines, output_path, replacements)`
 
 | Parameter | Type | Description |
 |---|---|---|
-| `template_path` | `str` | Path to the source GXT template |
+| `template_lines` | `list[str]` | Cached lines of the source GXT template |
 | `output_path` | `str` | Path for the generated output file |
-| `replacements` | `dict[str,str]` | Field substitutions |
-| `smk_diag_no` | `str \| None` | Overrides `diag_no` for SMK files |
+| `replacements` | `dict[str,str]` | Field substitutions (substitution halts at `pict_bytes=`) |
 
 ---
 
@@ -422,7 +462,7 @@ Run with no arguments to launch GUI mode.
 | LIM-01 | The Excel sheet name is hard-coded as `GXT-data`; multi-sheet selection is not supported. |
 | LIM-02 | `n_diag` is not updated. A future release may set it based on the number of diagrams per filing. |
 | LIM-03 | `diag_spec_mask` → `diag_no` mapping in SMK files should be validated against the ITU BR database before production use. |
-| LIM-04 | The tool does not validate that generated GXT files are accepted by ITU BR software; manual verification is recommended for the first run on a new filing. |
+| LIM-04 | Input validation (§6.1a) catches missing header fields, unsafe/duplicate beam names, and bad `EMI_RCP` values, but the tool does not validate that generated GXT files are accepted by ITU BR software; manual verification is still recommended for the first run on a new filing. |
 | FUT-01 | Add support for selecting the target sheet name in the GUI and CLI. |
 | FUT-02 | Add a `--dry-run` CLI flag that logs planned outputs without writing files. |
 | FUT-03 | Batch mode: process multiple Excel files in a single invocation. |
